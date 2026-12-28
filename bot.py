@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import asyncio
 from datetime import datetime
 
 import discord
@@ -12,12 +11,10 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 DB_PATH = os.getenv("DB_PATH", "kataeb.db")
 
-# الحساب الرئيسي المسموح له بإدارة رتبة مشرف
 OWNER_IDS = {593054207196790814}
 STAFF_ROLE_NAME = "مشرف"
 MAIN_ROLE_NAME = "مشرف رئيسي"
 
-# الحدود القصوى لكل تسجيل
 LIMITS = {
     "الأحجار": 50,
     "السيارات": 10,
@@ -37,7 +34,7 @@ def db():
 
 
 def setup_database():
-    # جدول جديد مستقل للإحصائيات الجديدة؛ لا يمس جدول reports القديم.
+    # جدول جديد مستقل؛ لا يحذف أو يغيّر جدول reports القديم.
     with db() as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS new_reports (
@@ -71,8 +68,6 @@ async def ensure_staff_role(guild):
             reason="إنشاء رتبة مشرف لبوت كتائب الموت"
         )
 
-    # رتبة منفصلة لصاحب الحساب الرئيسي حتى يستطيع منح رتبة مشرف
-    # من واجهة Discord؛ يجب أن تكون أعلى من رتبة مشرف وأدنى من رتبة البوت.
     main_role = discord.utils.get(guild.roles, name=MAIN_ROLE_NAME)
     if main_role is None:
         main_role = await guild.create_role(
@@ -120,19 +115,34 @@ async def ensure_staff_role(guild):
 
 class ReportModal(discord.ui.Modal):
     def __init__(self, kind):
-        super().__init__(title=f"تسجيل {kind}")
+        super().__init__(title=f"تسجيل {kind}", timeout=300)
         self.kind = kind
+
         self.quantity = discord.ui.TextInput(
-            label=f"الكمية (من 1 إلى {LIMITS[kind]})",
-            placeholder=f"أدخل رقماً لا يتجاوز {LIMITS[kind]}",
+            placeholder=f"أدخل رقماً من 1 إلى {LIMITS[kind]}",
             max_length=3
         )
-        self.add_item(self.quantity)
+        self.proof = discord.ui.FileUpload(
+            custom_id=f"proof_{'stones' if kind == 'الأحجار' else 'cars'}",
+            min_values=1,
+            max_values=1,
+            required=True
+        )
+
+        self.add_item(discord.ui.Label(
+            text=f"الكمية (1 إلى {LIMITS[kind]})",
+            component=self.quantity
+        ))
+        self.add_item(discord.ui.Label(
+            text="صورة الإثبات",
+            description="ارفع صورة واضحة تظهر تفاصيل الإنجاز ووقت اللعبة.",
+            component=self.proof
+        ))
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
             quantity = int(self.quantity.value)
-        except ValueError:
+        except (ValueError, TypeError):
             await interaction.response.send_message(
                 "أدخل رقماً صحيحاً فقط.", ephemeral=True
             )
@@ -145,14 +155,113 @@ class ReportModal(discord.ui.Modal):
             )
             return
 
-        await interaction.response.send_message(
-            "أرسل صورة الإثبات الآن كرسالة مرفقة في هذا الروم خلال 3 دقائق. "
-            "يجب أن تكون الصورة واضحة وتُظهر تفاصيل الإنجاز ووقت اللعبة.",
-            ephemeral=True
-        )
+        if not self.proof.values:
+            await interaction.response.send_message(
+                "يجب إرفاق صورة إثبات قبل الإرسال.", ephemeral=True
+            )
+            return
 
-        asyncio.create_task(
-            collect_proof(interaction, self.kind, quantity)
+        attachment = self.proof.values[0]
+        is_image = (
+            (attachment.content_type or "").startswith("image/")
+            or attachment.filename.lower().endswith(
+                (".png", ".jpg", ".jpeg", ".webp", ".gif")
+            )
+        )
+        if not is_image:
+            await interaction.response.send_message(
+                "الملف المرفق يجب أن يكون صورة (PNG أو JPG أو WEBP أو GIF).",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        channel = interaction.channel
+        if channel is None:
+            await interaction.followup.send(
+                "تعذر العثور على روم التسجيل. حاول مرة أخرى.",
+                ephemeral=True
+            )
+            return
+
+        try:
+            uploaded_file = await attachment.to_file()
+        except (discord.HTTPException, discord.NotFound, OSError):
+            await interaction.followup.send(
+                "تعذر استلام الصورة. أعد المحاولة بصورة أخرى.",
+                ephemeral=True
+            )
+            return
+
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with db() as con:
+            cursor = con.execute("""
+                INSERT INTO new_reports
+                (user_id, username, kind, quantity, channel_id, created_at, status, image_url)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+            """, (
+                interaction.user.id,
+                interaction.user.display_name,
+                self.kind,
+                quantity,
+                interaction.channel_id,
+                now,
+                ""
+            ))
+            report_id = cursor.lastrowid
+
+        embed = discord.Embed(
+            title="📋 تسجيل إنجاز جديد",
+            color=discord.Color.orange()
+        )
+        embed.add_field(name="رقم التسجيل", value=f"#{report_id}")
+        embed.add_field(name="العضو", value=interaction.user.mention)
+        embed.add_field(name="نوع العمل", value=self.kind)
+        embed.add_field(name="الكمية", value=str(quantity))
+        embed.add_field(name="التاريخ والوقت", value=now, inline=False)
+        embed.add_field(name="الحالة", value="⏳ بانتظار اعتماد المشرف", inline=False)
+        embed.set_image(url=f"attachment://{uploaded_file.filename}")
+
+        try:
+            report_message = await channel.send(
+                embed=embed,
+                file=uploaded_file,
+                view=ReviewView(report_id)
+            )
+        except discord.Forbidden:
+            with db() as con:
+                con.execute("DELETE FROM new_reports WHERE id=?", (report_id,))
+            await interaction.followup.send(
+                "البوت لا يملك صلاحية إرسال التقارير والصور في هذا الروم. "
+                "تأكد من صلاحيات Send Messages وAttach Files وEmbed Links.",
+                ephemeral=True
+            )
+            return
+        except discord.HTTPException as error:
+            with db() as con:
+                con.execute("DELETE FROM new_reports WHERE id=?", (report_id,))
+            print(f"تعذر نشر التقرير: {error}")
+            await interaction.followup.send(
+                "حدث خطأ أثناء نشر التقرير. حاول مرة أخرى أو أبلغ المشرف.",
+                ephemeral=True
+            )
+            return
+
+        image_url = (
+            report_message.attachments[0].url
+            if report_message.attachments else ""
+        )
+        with db() as con:
+            con.execute(
+                "UPDATE new_reports SET message_id=?, image_url=? WHERE id=?",
+                (report_message.id, image_url, report_id)
+            )
+
+        await interaction.followup.send(
+            f"تم استلام الصورة وتسجيل العملية برقم #{report_id}. "
+            "بانتظار مراجعة المشرف.",
+            ephemeral=True
         )
 
 
@@ -239,95 +348,6 @@ class ReviewView(discord.ui.View):
         await self.finish_review(interaction, "rejected", "❌ مرفوض")
 
 
-async def collect_proof(interaction, kind, quantity):
-    def check(message):
-        return (
-            message.author.id == interaction.user.id
-            and message.channel.id == interaction.channel_id
-            and len(message.attachments) > 0
-            and any(
-                (attachment.content_type or "").startswith("image/")
-                or attachment.filename.lower().endswith(
-                    (".png", ".jpg", ".jpeg", ".webp")
-                )
-                for attachment in message.attachments
-            )
-        )
-
-    try:
-        proof_message = await bot.wait_for("message", check=check, timeout=180)
-    except asyncio.TimeoutError:
-        try:
-            await interaction.followup.send(
-                "انتهت مهلة رفع الإثبات. اضغط زر التسجيل وحاول مرة أخرى.",
-                ephemeral=True
-            )
-        except discord.HTTPException:
-            pass
-        return
-
-    attachment = next(
-        (
-            item for item in proof_message.attachments
-            if (item.content_type or "").startswith("image/")
-            or item.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
-        ),
-        None
-    )
-
-    if attachment is None:
-        return
-
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with db() as con:
-        cursor = con.execute("""
-            INSERT INTO new_reports
-            (user_id, username, kind, quantity, channel_id, created_at, status, image_url)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
-        """, (
-            interaction.user.id,
-            interaction.user.display_name,
-            kind,
-            quantity,
-            interaction.channel_id,
-            now,
-            attachment.url
-        ))
-        report_id = cursor.lastrowid
-
-    embed = discord.Embed(
-        title="📋 تسجيل إنجاز جديد",
-        color=discord.Color.orange()
-    )
-    embed.add_field(name="رقم التسجيل", value=f"#{report_id}")
-    embed.add_field(name="العضو", value=interaction.user.mention)
-    embed.add_field(name="نوع العمل", value=kind)
-    embed.add_field(name="الكمية", value=str(quantity))
-    embed.add_field(name="التاريخ والوقت", value=now, inline=False)
-    embed.add_field(name="الحالة", value="⏳ بانتظار اعتماد المشرف", inline=False)
-    embed.set_image(url=attachment.url)
-
-    report_message = await interaction.channel.send(
-        embed=embed,
-        view=ReviewView(report_id)
-    )
-
-    with db() as con:
-        con.execute(
-            "UPDATE new_reports SET message_id=? WHERE id=?",
-            (report_message.id, report_id)
-        )
-
-    try:
-        await interaction.followup.send(
-            f"تم استلام الإثبات وتسجيل العملية برقم #{report_id}. "
-            "بانتظار مراجعة المشرف.",
-            ephemeral=True
-        )
-    except discord.HTTPException:
-        pass
-
-
 @bot.command(name="setup_work")
 async def setup_work(ctx):
     if not is_staff(ctx.author):
@@ -344,7 +364,7 @@ async def setup_work(ctx):
         return
 
     await ctx.send(
-        f"**لوحة تسجيل {kind}**\nاضغط الزر أدناه لتسجيل إنجازك وإرفاق صورة الإثبات.",
+        f"**لوحة تسجيل {kind}**\nاضغط الزر أدناه لفتح نموذج التسجيل وإرفاق صورة الإثبات.",
         view=WorkPanel(kind)
     )
 
