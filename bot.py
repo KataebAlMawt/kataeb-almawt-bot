@@ -266,6 +266,7 @@ async def setup_work(ctx):
 
 
 # إحصائيات الإنجازات المعتمدة
+
 @bot.command(name="stats")
 async def stats(ctx):
     with db() as con:
@@ -276,6 +277,27 @@ async def stats(ctx):
             GROUP BY user_id, kind
             ORDER BY username
         """).fetchall()
+
+    if not rows:
+        await ctx.send("لا توجد إنجازات معتمدة حتى الآن.")
+        return
+
+    members = {}
+
+    for username, kind, total in rows:
+        members.setdefault(username, []).append(
+            f"• {kind}: {int(total or 0)}"
+        )
+
+    message = "📊 **إحصائيات أعضاء كتائب الموت**\n\n"
+
+    for username, achievements in members.items():
+        message += f"👤 **{username}**\n"
+        message += "\n".join(achievements) + "\n\n"
+
+    for i in range(0, len(message), 1900):
+        await ctx.send(message[i:i+1900])
+
 
     if not rows:
         await ctx.send("لا توجد إنجازات معتمدة حتى الآن.")
