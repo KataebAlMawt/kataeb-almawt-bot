@@ -40,8 +40,15 @@ def setup_database():
         """)
 
 
+OWNER_IDS = {
+    593054207196790814
+}
+
 def is_leader(member):
-    return any(role.name == "قائد" for role in member.roles)
+    return (
+        member.id in OWNER_IDS
+        or any(role.name == "قائد" for role in member.roles)
+    )
 
 
 # لوحة تسجيل الإنجازات
